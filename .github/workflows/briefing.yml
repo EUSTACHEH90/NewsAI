@@ -1,0 +1,22 @@
+name: Briefing quotidien
+
+on:
+  schedule:
+    # GitHub utilise l'heure UTC. 07:00 UTC = 08:00 à Paris en hiver.
+    - cron: "0 7 * * *"
+  workflow_dispatch:  # permet de le lancer à la main pour tester
+
+jobs:
+  briefing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python briefing.py
+        env:
+          BIGMODEL_API_KEY: ${{ secrets.BIGMODEL_API_KEY }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
