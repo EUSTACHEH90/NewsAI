@@ -2,10 +2,9 @@ name: Briefing quotidien
 
 on:
   schedule:
-    # GitHub utilise l'heure UTC. 07:00 UTC = 08:00 à Paris en hiver.
-    - cron: "0 7 * * *"
-  workflow_dispatch:  # permet de le lancer à la main pour tester
-
+    - cron: "10 0 * * *"   # 00:10 UTC = 08:10 à Zhengzhou
+  workflow_dispatch:
+  
 jobs:
   briefing:
     runs-on: ubuntu-latest
