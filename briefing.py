@@ -7,10 +7,12 @@ import html as htmllib
 import os
 import re
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote_plus, urljoin
 
 import feedparser
+import markdown as mdlib
 import requests
 from dotenv import load_dotenv
 
@@ -70,7 +72,7 @@ SOURCES = [
     ("Tech news — China", "https://36kr.com/feed", 4, 2),
     ("Tech news — China", "https://www.qbitai.com/feed", 4, 2),            # 量子位
     ("Tech news — China", "https://www.jiqizhixin.com/rss", 4, 2),         # 机器之心
-    ("Tech news — China", "https://www.infoq.cn/feed", 3, 2),
+    ("Tech news — China", "https://www.ithome.com/rss/", 3, 2),            # IT之家
     ("Tech news — China", "https://www.oschina.net/news/rss", 3, 2),       # 开源中国
     # Europe
     ("Tech news — Europe", "https://tech.eu/feed/", 5, 3),
@@ -83,7 +85,6 @@ SOURCES = [
     # Africa
     ("Tech news — Africa", "https://techcabal.com/feed/", 4, 3),
     ("Tech news — Africa", "https://disrupt-africa.com/feed/", 3, 3),
-    ("Tech news — Africa", "https://techpoint.africa/feed/", 3, 3),
     # Security
     ("Security", "https://www.freebuf.com/feed", 3, 2),
     ("Security", "https://feeds.feedburner.com/TheHackersNews", 3, 2),
@@ -165,6 +166,28 @@ UNIVERSITY_KEYWORDS = (
 DATE_RE = re.compile(r"(20\d{2})[/\-.年](\d{1,2})[/\-.月](\d{1,2})")
 
 
+DAY_MONTH_RE = re.compile(r"(\d{1,2})\s+(20\d{2})/(\d{1,2})(?!\d)")
+
+
+def clean_text(t: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", htmllib.unescape(t))).strip()
+
+
+def parse_date(before: str, after: str):
+    """Dates appear either as 'DD YYYY/MM' before the title, or as 'YYYY/MM/DD' after it."""
+    try:
+        found = DAY_MONTH_RE.findall(before)
+        if found:
+            day, year, month = found[-1]
+            return datetime(int(year), int(month), int(day))
+        m = DATE_RE.search(after)
+        if m:
+            return datetime(int(m[1]), int(m[2]), int(m[3]))
+    except ValueError:
+        pass
+    return None
+
+
 def scrape_university():
     """Best-effort reading of HAUT pages. A failing page is skipped with a warning."""
     items, seen = [], set()
@@ -192,15 +215,14 @@ def scrape_university():
             link = urljoin(url, htmllib.unescape(href))
             if link in seen or title in seen:
                 continue
-            context = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", htmllib.unescape(after))).strip()[:100]
-            d = DATE_RE.search(context)
-            if d:
-                try:
-                    if now - datetime(int(d[1]), int(d[2]), int(d[3])) > timedelta(days=45):
-                        continue  # skip old items
-                except ValueError:
-                    pass
-            items.append({"title": title, "link": link, "summary": context})
+            # Keep only the text that belongs to THIS item (between the previous and the next link)
+            before = clean_text(page[max(0, m.start() - 160):m.start()].rsplit("</a>", 1)[-1])
+            context = clean_text(re.split(r"<a |<li|<tr|<div", after)[0])[:100]
+            when = parse_date(before, context)
+            if when and now - when > timedelta(days=45):
+                continue  # skip old items
+            summary = (f"date: {when:%Y-%m-%d}; " if when else "") + context
+            items.append({"title": title, "link": link, "summary": summary})
             seen.add(link)
             seen.add(title)
             count += 1
@@ -249,43 +271,131 @@ def fetch_items():
     return result
 
 
-def build_prompt(items: dict) -> str:
+STUDENT = (
+    f"a Master's student in AI and big data at {UNIVERSITY_EN} (河南工业大学), in Henan, China. "
+    "Priorities: the student's own university first, then China (Zhengzhou and Henan, then nationwide), "
+    "then Europe, the USA, Canada and Africa."
+)
+
+RULES = """Rules:
+- Write in clear, concise English, in Markdown only: ## and ### headings, "- " bullets, [text](url) links. No HTML, no code blocks.
+- One bullet per item: a **bold short title**, then one short sentence on why it matters, then a [Source](url) link taken from the data.
+- Translate non-English titles into English and keep the original name in parentheses for key organizations or events.
+- Give a date or deadline only if it appears in the data (a "date:" field is the item's date). Never guess dates.
+- Do NOT invent any information, company or link. Use only the data below.
+- Keep only what is relevant for a Master's student in AI / big data / computer science. Skip purely administrative or political notices and duplicates.
+- If a subsection has nothing useful, write "Nothing notable today." under its heading."""
+
+
+def format_items(items: dict, prefixes) -> str:
     blocks = []
     for category in sorted(items):
-        lines = [f"- {e['title']} | {e['link']} | {e['summary']}" for e in items[category]]
-        blocks.append(f"## {category}\n" + "\n".join(lines))
+        if category.startswith(prefixes):
+            lines = [f"- {e['title']} | {e['link']} | {e['summary']}" for e in items[category]]
+            blocks.append(f"### {category}\n" + "\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def llm(prompt: str, max_tokens: int = 3500) -> str:
+    last_error = None
+    send_thinking_flag = True
+    for attempt in range(4):
+        try:
+            payload = {
+                "model": MODEL,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.2,
+                "max_tokens": max_tokens,
+            }
+            if send_thinking_flag:
+                # Reasoning models (GLM-4.5 and later) can spend every token "thinking" and return an empty answer
+                payload["thinking"] = {"type": "disabled"}
+            resp = requests.post(
+                API_URL,
+                headers={"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"},
+                json=payload,
+                timeout=180,
+            )
+            if resp.status_code == 400 and send_thinking_flag:
+                send_thinking_flag = False
+                print("[warn] model rejected the 'thinking' option, retrying without it", file=sys.stderr)
+                continue
+            resp.raise_for_status()
+            data = resp.json()
+            choice = data["choices"][0]
+            text = (choice["message"].get("content") or "").strip()
+            if not text:
+                raise RuntimeError(f"empty answer (finish_reason={choice.get('finish_reason')}, usage={data.get('usage')})")
+            return re.sub(r"^```(?:markdown|md|html)?\s*|\s*```$", "", text)
+        except Exception as e:
+            last_error = e
+            print(f"[warn] model call failed (attempt {attempt + 1}): {e}", file=sys.stderr)
+            time.sleep(3 * (attempt + 1))
+    raise last_error
+
+
+def raw_list(title: str, data: str) -> str:
+    """Fallback if the model fails: show the raw items as a plain list."""
+    lines = [f"## {title}"]
+    for line in data.splitlines():
+        if line.startswith("- ") and line.count(" | ") >= 2:
+            name, link = line[2:].split(" | ")[:2]
+            lines.append(f"- [{name}]({link})")
+    return "\n".join(lines)
+
+
+# (section heading, category prefixes, extra instructions)
+SECTIONS = [
+    ("From your university (HAUT)", ("University",),
+     "Use these subsections: ### Recruitment (campus talks 宣讲会, job fairs 双选会, job briefs 招聘简章), "
+     "### Competitions & contests, ### Talks & notices. Put the date or deadline first in each bullet when available."),
+    ("Tech & AI news", ("Tech news", "Security"),
+     "Use these subsections: ### China, ### Europe, ### USA & world, ### Canada, ### Africa, ### Security "
+     "(2 to 4 bullets each; skip a subsection only if it has no data). End with ### Tool of the day: one tool or project from the data."),
+    ("Internships & jobs", ("Internships",),
+     "Use these subsections in this order: ### China — Zhengzhou / Henan, ### China — nationwide, ### Europe, ### USA, ### Canada, ### Africa."),
+    ("Competitions & hackathons", ("Competitions",),
+     "Use these subsections in this order: ### China — Zhengzhou / Henan, ### China — nationwide, ### Europe, ### USA, ### Canada, ### Africa, ### World (CTF)."),
+    ("Conferences", ("Conferences",),
+     "Use these subsections in this order: ### China — Zhengzhou / Henan, ### China — nationwide, ### Europe, ### USA, ### Canada, ### Africa."),
+]
+
+
+def build_sections(items: dict) -> list:
     today = datetime.now().strftime("%d %B %Y")
-    return f"""You are writing the daily briefing of a Master's student in AI and big data at {UNIVERSITY_EN} (河南工业大学), in Henan, China. Date: {today}.
-The student wants to follow internships, competitions, hackathons, conferences and tech news. Priority: the student's own university, then China (first Zhengzhou and Henan, then the rest of the country), then Europe, the USA, Canada and Africa.
-
-Here are the collected items (title | link | excerpt), in several languages (Chinese, English, French, German...):
-
-{chr(10).join(blocks)}
-
-Instructions:
-- Reply ONLY with simple HTML (h2, h3, ul, li, a, p, b), without html/body tags or code blocks.
-- Write in clear, concise English. Translate foreign-language titles into English and keep the original name in parentheses for important organizations or events.
-- Structure:
-  1. "Top stories": the 3 most important items of the day (one sentence each).
-  2. "From your university (HAUT)": from the section "University (HAUT) — announcements": campus recruitment talks (宣讲会), job fairs (双选会), job briefs, competitions, notices and academic talks. Group them (Recruitment, Competitions & contests, Talks & notices) and give the date or deadline when it appears. Prefer items relevant to AI, big data, computer science and engineering students; skip purely administrative or political notices.
-  3. "Tech & AI news": subsections China, Europe, USA & world, Canada, Africa (2 to 4 bullets each; do not skip a region that has data). Add 1 to 2 cybersecurity bullets at the end.
-  4. "Internships & jobs", "Competitions & hackathons" and "Conferences": for each, subsections in this order: China — Zhengzhou / Henan, China — nationwide, Europe, USA, Canada, Africa (and World for CTFs).
-  5. "Tool of the day": one tool or project taken from the data.
-- Keep only what is relevant for a Master's student in AI / big data / computer science. Give the registration deadline or event date when it appears in the data. Say whether an offer seems open to international students when this is stated.
-- Every bullet contains an <a href> link to the provided source.
-- Do NOT invent any information, date, company or link: use only the data above. If a subsection is empty or uninteresting, write "Nothing notable today"."""
+    results = []
+    for title, prefixes, extra in SECTIONS:
+        data = format_items(items, prefixes)
+        if not data:
+            continue
+        prompt = (
+            f"You are writing one section of the daily briefing of {STUDENT} Date: {today}.\n\n"
+            f"Write ONLY the section titled \"## {title}\".\n{extra}\n\n{RULES}\n\n"
+            f"Data (title | link | excerpt):\n\n{data}"
+        )
+        try:
+            results.append(llm(prompt))
+        except Exception as e:
+            print(f"[warn] section '{title}' left as a raw list: {e}", file=sys.stderr)
+            results.append(raw_list(title, data))
+    return results
 
 
-def summarize(prompt: str) -> str:
-    resp = requests.post(
-        API_URL,
-        headers={"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"},
-        json={"model": MODEL, "messages": [{"role": "user", "content": prompt}], "temperature": 0.3},
-        timeout=180,
+def build_top_stories(sections: list) -> str:
+    sections = [x for x in sections if x and x.strip()]
+    if not sections:
+        return ""
+    prompt = (
+        f"Below are the sections of a daily briefing for {STUDENT}\n\n"
+        "Write ONLY a section titled \"## Top stories\" with the 3 most useful items for this student today "
+        "(prefer his university, then China). One bullet each: a **bold title**, one sentence, and the [Source](url) "
+        "link already present in the text. Use Markdown only and invent nothing.\n\n" + "\n\n".join(sections)
     )
-    resp.raise_for_status()
-    text = resp.json()["choices"][0]["message"]["content"]
-    return re.sub(r"^```(?:html)?\s*|\s*```$", "", text.strip())
+    try:
+        return llm(prompt, max_tokens=700)
+    except Exception as e:
+        print(f"[warn] top stories skipped: {e}", file=sys.stderr)
+        return ""
 
 
 # ---------- Official links (hard-coded, never generated by the AI) ----------
@@ -387,11 +497,26 @@ def build_links_html() -> str:
     return "".join(parts)
 
 
+EMAIL_CSS = """
+body{margin:0;padding:0;background:#f4f5f7}
+.wrap{max-width:680px;margin:0 auto;padding:24px;background:#ffffff;font-family:-apple-system,Segoe UI,Arial,sans-serif;font-size:15px;line-height:1.55;color:#1f2933}
+h1{font-size:22px;margin:0 0 4px}
+h2{font-size:19px;margin:30px 0 8px;padding-bottom:6px;border-bottom:2px solid #2563eb;color:#111827}
+h3{font-size:16px;margin:18px 0 6px;color:#2563eb}
+ul{padding-left:20px;margin:6px 0}
+li{margin:0 0 8px}
+a{color:#2563eb;text-decoration:none}
+hr{border:none;border-top:1px solid #e5e7eb;margin:28px 0}
+p{margin:6px 0}
+"""
+
+
 def send_mail(html_body: str):
     subject = f"Your daily tech briefing — {datetime.now().strftime('%d %B %Y')}"
     wrapper = (
-        '<div style="font-family:Arial,sans-serif;max-width:640px;margin:auto;'
-        f'line-height:1.5;color:#222">{html_body}</div>'
+        f"<html><head><meta charset='utf-8'><style>{EMAIL_CSS}</style></head><body>"
+        f"<div class='wrap'><h1>Your daily tech briefing</h1>"
+        f"<p style='color:#6b7280'>{datetime.now().strftime('%A, %d %B %Y')}</p>{html_body}</div></body></html>"
     )
     resp = requests.post(
         "https://api.resend.com/emails",
@@ -412,5 +537,11 @@ if __name__ == "__main__":
     if not items:
         sys.exit("No source responded.")
     print({k: len(v) for k, v in items.items()})
-    send_mail(summarize(build_prompt(items)) + build_links_html())
+    sections = [x for x in build_sections(items) if x and x.strip()]
+    if not sections:
+        sys.exit("No section could be generated, mail not sent.")
+    top = build_top_stories(sections)
+    body_md = "\n\n".join(([top] if top else []) + sections)
+    html_body = mdlib.markdown(body_md, extensions=["extra"]) + build_links_html()
+    send_mail(html_body)
     print("Briefing sent.")
